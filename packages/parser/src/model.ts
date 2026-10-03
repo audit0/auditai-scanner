@@ -485,10 +485,15 @@ export interface RlsTable {
   /**
    * What `authenticated` may still UPDATE or INSERT column by column after the migrations' GRANT and
    * REVOKE statements (`sql-table-grants.ts`): a key holds the columns left, `[]` none. Absent, or a
-   * key absent: every column, which is Supabase's default for tables in public. Migration scans only;
-   * a live snapshot says it with `apiGrants` instead.
+   * key absent: every column, which is Supabase's default for tables in public. A live snapshot
+   * fills it from the table and column privileges it reports.
    */
   authenticatedWrites?: { update?: string[]; insert?: string[] };
+  /**
+   * Live snapshots only: whether the table holds any row, as the database's statistics say (never by
+   * reading one). Absent in a repository scan and in snapshots taken before the query sent it.
+   */
+  hasRows?: boolean;
   /**
    * Data API roles whose SELECT on the whole relation a migration REVOKE took away and no later GRANT
    * gave back (`sql-table-grants.ts`). Absent: both keep it, Supabase's default in public. Migration

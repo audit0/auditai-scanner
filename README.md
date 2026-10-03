@@ -87,14 +87,19 @@ prove it.
 What a stranger can do with your data is decided by the database as it runs, not by the migrations
 folder: a policy added in the dashboard, a table made by hand, a revoke that ran inside a `DO` block.
 `--snapshot-query` prints one read-only `SELECT` over the Postgres catalog: tables and whether row
-level security is on, policies, grants to `anon` and `authenticated`, functions and storage buckets.
+level security is on, policies, grants to `anon` and `authenticated`, functions, the triggers that
+decide what a row may hold, enum values and storage buckets.
 
 1. `npx auditai-scan --snapshot-query`, paste it into Supabase → SQL Editor → Run.
 2. Save the one cell it returns as `snapshot.json` (the editor's JSON or CSV export works too).
 3. `npx auditai-scan --snapshot snapshot.json`.
 
-The query reads the catalog and changes nothing. No row of your data is read; the source of a
-function is included only when the function is `SECURITY DEFINER`. Every finding comes with the
+The query reads the catalog and changes nothing. No row of your data is read: whether a table has
+rows comes from the database's own statistics. The source of a function is included only when it is
+`SECURITY DEFINER` or the function of a trigger that runs on sign-up or before a row is inserted or
+updated, because only those decide who can do what. A snapshot shows the database's real triggers,
+so the role, sign-up and credits rules (S6–S8) judge the live guards, not the migrations' guess.
+Every finding comes with the
 migration that closes it. The same check runs in the browser at
 [auditai.sh/check](https://auditai.sh/check), where nothing you paste is stored.
 

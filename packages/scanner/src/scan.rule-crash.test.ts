@@ -4,7 +4,7 @@ import { formatScanText } from "./format.js";
 import { runScan } from "./scan.js";
 
 /**
- * REVIEW.md #1: a rule that throws must never make the scan look clean. `runRules` (rule.ts)
+ * A rule that throws must never make the scan look clean. `runRules` (rule.ts)
  * already catches the throw so one broken rule cannot take the whole scan down, but before this
  * fix its only trace was a line in `warnings`, which `blocking` and the CLI exit code ignored.
  *

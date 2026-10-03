@@ -77,7 +77,7 @@ export interface ScanResult {
   coverageStatement: string;
   blocking: boolean;
   /**
-   * A rule threw during evaluation (REVIEW.md #1): its findings are missing from this report, so
+   * A rule threw during evaluation : its findings are missing from this report, so
    * a clean result here is not proof the project is clean. The message is in `summary.warnings`.
    */
   incomplete: boolean;

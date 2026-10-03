@@ -776,7 +776,7 @@ const WRITE = new RegExp(
 );
 const NOT_A_RELATION = new Set(["set", "of", "skip", "nowait", "only", "on"]);
 
-function writesOf(body: string): string[] {
+export function writesOf(body: string): string[] {
   const out: string[] = [];
   for (const m of body.matchAll(WRITE)) {
     const schema = m[1]?.toLowerCase();

@@ -8,11 +8,15 @@ import type {
   RlsTable,
   RouteHandler,
   SqlFunctionInfo,
+  SqlTrigger,
   StorageBucket,
   SupabaseQuery,
 } from "./model.js";
 import { paramsReachingExecute } from "./sql-dynamic.js";
-import { roleColumnsIn } from "./sql-role-source.js";
+import { writesOf } from "./sql-functions.js";
+import { metadataCopiesIn } from "./sql-metadata-copy.js";
+import { entitlementColumnsIn, roleColumnsIn, scopeColumnsIn } from "./sql-role-source.js";
+import { triggerColumnFacts } from "./sql-trigger-facts.js";
 
 /**
  * A snapshot of a live Postgres database, read by the query in
@@ -44,6 +48,14 @@ export interface SnapshotModel {
    */
   dataApiRoutes: RouteHandler[];
   sqlFunctions: SqlFunctionInfo[];
+  /**
+   * The enabled triggers on auth.users and the BEFORE triggers on tables of public, read like the
+   * ones in migrations. Absent when the snapshot predates the field: then nothing is known about
+   * triggers, and the rules that need to see a guard stay silent rather than assume there is none.
+   */
+  sqlTriggers?: SqlTrigger[];
+  /** Labels of the enum types in public, keyed by bare lowercase type name like `ProjectModel.enums`. */
+  enums?: Record<string, string[]>;
   storageBuckets: StorageBucket[];
   /** ISO timestamp the snapshot was taken, as the database reported it. */
   takenAt: string;
@@ -247,6 +259,9 @@ function readTable(v: unknown): RlsTable | null {
     table.kind = kind;
   if (Array.isArray(v.grants)) table.apiGrants = apiGrants(v.grants);
   if (Array.isArray(v.columnGrants)) table.apiColumnGrants = apiGrants(v.columnGrants);
+  if (typeof v.hasRows === "boolean") table.hasRows = v.hasRows;
+  const writes = authenticatedWrites(v.grants, v.columnGrants);
+  if (writes) table.authenticatedWrites = writes;
   if ((kind === "view" || kind === "matview") && typeof v.securityInvoker === "boolean")
     table.viewSecurityInvoker = kind === "view" ? v.securityInvoker : false;
   if ((kind === "view" || kind === "matview") && Array.isArray(v.sources))
@@ -312,6 +327,56 @@ function apiGrants(v: readonly unknown[]): { anon: string[]; authenticated: stri
   return { anon: [...out.anon], authenticated: [...out.authenticated] };
 }
 
+/**
+ * What a signed-in user may UPDATE or INSERT column by column, as `RlsTable.authenticatedWrites` holds
+ * it for migrations: absent for a kind the table privilege covers, the columns granted one by one
+ * otherwise (none when there are none). A grant to PUBLIC counts for authenticated. Snapshots taken
+ * before `columnGrants` named the column cannot say which column a grant is for, so that kind stays
+ * unknown, which the rules read as every column writable.
+ */
+function authenticatedWrites(
+  grants: unknown,
+  columnGrants: unknown,
+): RlsTable["authenticatedWrites"] | undefined {
+  if (!Array.isArray(grants) || !Array.isArray(columnGrants)) return undefined;
+  const table = apiGrants(grants).authenticated;
+  const out: NonNullable<RlsTable["authenticatedWrites"]> = {};
+  for (const kind of ["update", "insert"] as const) {
+    if (table.includes(kind)) continue;
+    const mine = columnGrants.filter(
+      (g): g is Json =>
+        isObj(g) &&
+        str(g.privilege).toLowerCase() === kind &&
+        ["authenticated", "public"].includes(str(g.grantee).toLowerCase()),
+    );
+    if (mine.some((g) => typeof g.column !== "string")) continue;
+    out[kind] = [...new Set(mine.map((g) => str(g.column).toLowerCase()))];
+  }
+  return out.update === undefined && out.insert === undefined ? undefined : out;
+}
+
+/**
+ * Facts read off a function body, the same ones the migration reader records: the tables it writes,
+ * the columns of the caller's own row it treats as a role, a tenant or an entitlement, and the
+ * columns it fills from sign-up metadata. Bodies arrive for SECURITY DEFINER functions and for the
+ * functions of the triggers the snapshot lists; for every other function the body is empty and so
+ * are these.
+ */
+function bodyFacts(fn: SqlFunctionInfo, body: string, truncated: boolean): void {
+  const writes = writesOf(body);
+  if (writes.length > 0) fn.writes = writes;
+  const roleColumns = roleColumnsIn(body);
+  if (roleColumns.length > 0) fn.roleColumns = roleColumns;
+  const scopeColumns = scopeColumnsIn(body);
+  if (scopeColumns.length > 0) fn.scopeColumns = scopeColumns;
+  const entitlementColumns = entitlementColumnsIn(body);
+  if (entitlementColumns.length > 0) fn.entitlementColumns = entitlementColumns;
+  // A cut body may end inside the statement that allow-lists the value; a copy seen there is not
+  // known to be unguarded.
+  const metadataCopies = truncated ? [] : metadataCopiesIn(body);
+  if (metadataCopies.length > 0) fn.metadataCopies = metadataCopies;
+}
+
 function readFunction(v: unknown): SqlFunctionInfo | null {
   if (!isObj(v)) return null;
   const schema = str(v.schema).toLowerCase();
@@ -346,8 +411,7 @@ function readFunction(v: unknown): SqlFunctionInfo | null {
   }
   const tables = relationsIn(body);
   if (tables.length > 0) fn.tables = tables;
-  const roleColumns = roleColumnsIn(body);
-  if (roleColumns.length > 0) fn.roleColumns = roleColumns;
+  bodyFacts(fn, body, bool(v.bodyTruncated));
   // Tables a function that is not SECURITY DEFINER updates, deletes from or merges into, as the
   // query reads them off its definition; `*` when it runs dynamic SQL next to such a word.
   const changes = [
@@ -366,6 +430,111 @@ function readFunction(v: unknown): SqlFunctionInfo | null {
   ].filter((c) => c !== "" && !NOT_A_RELATION.has(c));
   if (changes.length > 0) fn.changes = changes;
   return fn;
+}
+
+const TRIGGER_EVENTS = new Set(["insert", "update", "delete", "truncate"]);
+
+/** A trigger function's key, spelled like `SqlFunctionInfo.name`: bare in public, `schema.name` elsewhere. */
+const functionKey = (schema: string, name: string): string =>
+  schema === "public" || schema === "" ? name.toLowerCase() : `${schema}.${name.toLowerCase()}`;
+
+/**
+ * The snapshot's triggers, read like `CREATE TRIGGER` in a migration. The function body comes from the
+ * `functions` list for a function of public (a trigger function takes no arguments, so the overload
+ * without any is the one) and from the trigger itself for a function elsewhere, which `functions`
+ * does not carry; such a function joins `sqlFunctions` so the rules find what it writes. A body the
+ * snapshot did not send reads as holding nothing back, the same as a migration trigger whose function
+ * the migrations never define. A body the query cut short reads as holding every column of its table:
+ * the guard may sit past the cut, and assuming none would report a hole the database closes.
+ */
+function readTriggers(
+  raw: readonly unknown[],
+  rawFunctions: readonly unknown[],
+  sqlFunctions: SqlFunctionInfo[],
+  tables: ReadonlyMap<string, RlsTable>,
+): SqlTrigger[] {
+  const publicBodies = new Map<string, { body: string; truncated: boolean }>();
+  for (const f of rawFunctions) {
+    if (!isObj(f) || typeof f.body !== "string") continue;
+    const schema = str(f.schema).toLowerCase();
+    if (schema !== "public" && schema !== "") continue;
+    const key = str(f.name).toLowerCase();
+    // The overload without arguments wins; otherwise the first body seen.
+    if (!publicBodies.has(key) || str(f.identity) === "")
+      publicBodies.set(key, { body: f.body, truncated: bool(f.bodyTruncated) });
+  }
+  // Many triggers often share one function; its facts are read once per guard shape.
+  const facts = new Map<string, ReturnType<typeof triggerColumnFacts>>();
+  const out: SqlTrigger[] = [];
+  for (const v of raw) {
+    if (!isObj(v)) continue;
+    const name = str(v.name).toLowerCase();
+    const table = str(v.table);
+    const timing = str(v.timing).toLowerCase();
+    if (name === "" || table === "") continue;
+    if (timing !== "before" && timing !== "after" && timing !== "instead of") continue;
+    const events = strings(v.events)
+      .map((e) => e.toLowerCase())
+      .filter((e): e is SqlTrigger["events"][number] => TRIGGER_EVENTS.has(e));
+    if (events.length === 0) continue;
+    const fnSchema = str(v.functionSchema).toLowerCase();
+    const fnName = str(v.function);
+    if (fnName === "") continue;
+    const key = functionKey(fnSchema, fnName);
+    const own = typeof v.functionBody === "string";
+    const source = own
+      ? { body: str(v.functionBody), truncated: bool(v.functionBodyTruncated) }
+      : (publicBodies.get(key) ?? { body: "", truncated: false });
+    const body = source.body.slice(0, MAX_BODY);
+    const securityDefiner = bool(v.securityDefiner);
+    const tableKeyOf = tableKey(str(v.schema).toLowerCase(), table);
+    const ofColumns = strings(v.columns).map((c) => c.toLowerCase());
+    if (key.includes(".") && !sqlFunctions.some((f) => f.name === key)) {
+      const fn: SqlFunctionInfo = {
+        name: key,
+        securityDefiner,
+        checksCaller: CALLER_IN_BODY.test(body),
+        // Outside public the Data API does not serve the function; only the trigger runs it.
+        grantedTo: [],
+        location: SNAPSHOT_REF,
+      };
+      if (fnName !== fnName.toLowerCase()) fn.sqlName = fnName;
+      bodyFacts(fn, body, source.truncated);
+      sqlFunctions.push(fn);
+    }
+    let read: ReturnType<typeof triggerColumnFacts>;
+    if (source.truncated) {
+      const all = tables.get(tableKeyOf)?.columns ?? [];
+      read = { checkedColumns: [...all], ...(all.length > 0 ? { forcedColumns: [...all] } : {}) };
+    } else {
+      const memo = `${key}|${securityDefiner}|${ofColumns.join(",")}`;
+      read = facts.get(memo) ?? triggerColumnFacts(body, securityDefiner, ofColumns);
+      facts.set(memo, read);
+    }
+    out.push({
+      name,
+      table: tableKeyOf,
+      timing,
+      events,
+      ...read,
+      function: key,
+      location: SNAPSHOT_REF,
+    });
+  }
+  return out;
+}
+
+/** `{ "user_role": ["member", "admin"] }`; absent when the snapshot predates the field. */
+function readEnums(v: unknown): Record<string, string[]> | undefined {
+  if (!isObj(v)) return undefined;
+  // No prototype: a column type spelled `constructor` must not find a function.
+  const out: Record<string, string[]> = Object.create(null);
+  for (const [name, labels] of Object.entries(v)) {
+    const key = name.toLowerCase();
+    if (key === "") continue;
+    out[key] = strings(labels).slice(0, 1_000);
+  }
+  return out;
 }
 
 /** Names called in a body, lowercase and without schema: `f(`, `public.f(`, `"f"(`. Linear in the body. */
@@ -471,6 +640,7 @@ export const SNAPSHOT_LIMITS = {
   tables: 5_000,
   policies: 20_000,
   functions: 10_000,
+  triggers: 20_000,
   buckets: 5_000,
   /** A policy condition or an argument list. The longest real ones are a few hundred characters. */
   text: 20_000,
@@ -484,6 +654,7 @@ function oversized(raw: Record<string, unknown>): string | null {
     tables: arr(raw.tables).length,
     policies: arr(raw.policies).length,
     functions: arr(raw.functions).length,
+    triggers: arr(raw.triggers).length,
     buckets: arr(raw.buckets).length,
   };
   for (const [kind, n] of Object.entries(counts)) {
@@ -498,6 +669,9 @@ function oversized(raw: Record<string, unknown>): string | null {
     if (isObj(f) && (long(f.arguments) || long(f.name) || long(f.returns)))
       return `too large: a function signature longer than ${SNAPSHOT_LIMITS.text} characters`;
   for (const t of arr(raw.tables)) if (isObj(t) && long(t.name)) return "too large: a table name";
+  for (const t of arr(raw.triggers))
+    if (isObj(t) && (long(t.name) || long(t.table) || long(t.function)))
+      return "too large: a trigger name";
   return null;
 }
 
@@ -560,6 +734,10 @@ export function parseLiveSnapshot(text: string): SnapshotResult {
     bodies.push(isObj(f) ? str(f.body).slice(0, MAX_BODY) : "");
   }
   propagateCallerChecks(sqlFunctions, bodies);
+  const sqlTriggers = Array.isArray(raw.triggers)
+    ? readTriggers(raw.triggers, arr(raw.functions), sqlFunctions, tables)
+    : undefined;
+  const enums = readEnums(raw.enums);
 
   const storageBuckets: StorageBucket[] = arr(raw.buckets)
     .filter(isObj)
@@ -573,6 +751,8 @@ export function parseLiveSnapshot(text: string): SnapshotResult {
       tables: [...tables.values()],
       dataApiRoutes: dataApiRoutes([...tables.values()]),
       sqlFunctions,
+      ...(sqlTriggers === undefined ? {} : { sqlTriggers }),
+      ...(enums === undefined ? {} : { enums }),
       storageBuckets,
       takenAt: str(raw.takenAt),
       postgres: str(raw.postgres),

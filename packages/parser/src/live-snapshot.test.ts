@@ -448,3 +448,217 @@ describe("views in a live snapshot", () => {
     expect(by.get("old_view")?.viewSources).toBeUndefined();
   });
 });
+
+describe("triggers and column privileges in a live snapshot", () => {
+  const keepRole = {
+    schema: "public",
+    name: "keep_role",
+    securityDefiner: false,
+    arguments: "",
+    identity: "",
+    executeGrants: ["PUBLIC"],
+    body: "begin if new.role is distinct from old.role then raise exception 'read-only'; end if; return new; end",
+  };
+
+  it("reads a BEFORE trigger with the columns its function holds back", () => {
+    const m = ok(
+      snapshot({
+        tables: [table({ name: "members", columns: [{ name: "role", type: "text" }] })],
+        functions: [keepRole],
+        triggers: [
+          {
+            schema: "public",
+            table: "members",
+            name: "Keep_Role",
+            timing: "before",
+            events: ["update"],
+            columns: [],
+            functionSchema: "public",
+            function: "keep_role",
+            securityDefiner: false,
+            functionBody: null,
+          },
+        ],
+      }),
+    );
+    expect(m.sqlTriggers).toEqual([
+      {
+        name: "keep_role",
+        table: "members",
+        timing: "before",
+        events: ["update"],
+        checkedColumns: ["role"],
+        function: "keep_role",
+        location: SNAPSHOT_REF,
+      },
+    ]);
+  });
+
+  it("keeps an UPDATE OF list and drops what is not a trigger", () => {
+    const m = ok(
+      snapshot({
+        triggers: [
+          {
+            schema: "public",
+            table: "members",
+            name: "of_role",
+            timing: "before",
+            events: ["update", "select"],
+            columns: ["Role"],
+            functionSchema: "public",
+            function: "unknown_fn",
+          },
+          { schema: "public", table: "members", name: "no_events", timing: "before", events: [] },
+          {
+            schema: "public",
+            table: "members",
+            name: "odd",
+            timing: "sometime",
+            events: ["insert"],
+          },
+        ],
+      }),
+    );
+    expect(m.sqlTriggers?.map((t) => [t.name, t.events, t.checkedColumns])).toEqual([
+      ["of_role", ["update"], ["role"]],
+    ]);
+  });
+
+  it("reads a sign-up trigger whose function lives outside public from the trigger itself", () => {
+    const m = ok(
+      snapshot({
+        triggers: [
+          {
+            schema: "auth",
+            table: "users",
+            name: "on_auth_user_created",
+            timing: "after",
+            events: ["insert"],
+            columns: [],
+            functionSchema: "private",
+            function: "handle_new_user",
+            securityDefiner: true,
+            functionBody:
+              "begin insert into public.profiles (id, role) values (new.id, new.raw_user_meta_data ->> 'role'); return new; end",
+          },
+        ],
+      }),
+    );
+    expect(m.sqlTriggers?.[0]).toMatchObject({
+      table: "auth.users",
+      function: "private.handle_new_user",
+    });
+    const fn = m.sqlFunctions.find((f) => f.name === "private.handle_new_user");
+    expect(fn).toMatchObject({ securityDefiner: true, grantedTo: [], writes: ["profiles"] });
+    expect(fn?.metadataCopies).toEqual([{ table: "profiles", column: "role", key: "role" }]);
+  });
+
+  it("has no triggers at all when the snapshot predates them", () => {
+    expect(ok(snapshot()).sqlTriggers).toBeUndefined();
+    expect(ok(snapshot({ triggers: [] })).sqlTriggers).toEqual([]);
+  });
+
+  it("knows which columns a signed-in user may update when the table privilege was revoked", () => {
+    const m = ok(
+      snapshot({
+        tables: [
+          table({
+            name: "staff",
+            grants: SUPABASE_GRANTS.filter(
+              (g) => !(g.grantee === "authenticated" && g.privilege === "UPDATE"),
+            ),
+            columnGrants: [
+              { grantee: "authenticated", privilege: "UPDATE", column: "full_name" },
+              { grantee: "anon", privilege: "UPDATE", column: "role" },
+            ],
+          }),
+          table({ name: "notes", columnGrants: [] }),
+        ],
+      }),
+    );
+    expect(m.tables.find((t) => t.table === "staff")?.authenticatedWrites).toEqual({
+      update: ["full_name"],
+    });
+    // The table privilege covers every column: nothing to record.
+    expect(m.tables.find((t) => t.table === "notes")?.authenticatedWrites).toBeUndefined();
+  });
+
+  it("leaves the columns unknown when an older snapshot did not name them", () => {
+    const m = ok(
+      snapshot({
+        tables: [
+          table({
+            grants: [],
+            columnGrants: [{ grantee: "authenticated", privilege: "UPDATE" }],
+          }),
+        ],
+      }),
+    );
+    // UPDATE is unknown; INSERT has no column grant at all, so none.
+    expect(m.tables[0]?.authenticatedWrites).toEqual({ insert: [] });
+  });
+
+  it("reads whether a table holds rows", () => {
+    const m = ok(
+      snapshot({
+        tables: [table({ name: "a", hasRows: true }), table({ name: "b", hasRows: null })],
+      }),
+    );
+    expect(m.tables.map((t) => t.hasRows)).toEqual([true, undefined]);
+  });
+});
+
+describe("function facts in a live snapshot match the migration reader", () => {
+  it("records the tables a SECURITY DEFINER function writes", () => {
+    // Since 3 October 2026 a snapshot fills `writes` as a migration scan does, so the storage and
+    // RPC rules no longer take a function that inserts for one that only reads public rows.
+    const m = ok(
+      snapshot({
+        functions: [
+          {
+            schema: "public",
+            name: "ping",
+            securityDefiner: true,
+            arguments: "",
+            identity: "",
+            returns: "boolean",
+            executeGrants: ["PUBLIC"],
+            body: "begin insert into public.visits (at) values (now()); return true; end",
+          },
+        ],
+      }),
+    );
+    expect(m.sqlFunctions[0]?.writes).toEqual(["visits"]);
+  });
+
+  it("drops metadata copies read off a body the query cut short", () => {
+    const body =
+      "begin insert into public.profiles (id, role) values (new.id, new.raw_user_meta_data ->> 'role');";
+    const fn = (bodyTruncated: boolean) =>
+      ok(
+        snapshot({
+          functions: [
+            {
+              schema: "public",
+              name: "handle_new_user",
+              securityDefiner: true,
+              arguments: "",
+              identity: "",
+              executeGrants: [],
+              body,
+              bodyTruncated,
+            },
+          ],
+        }),
+      ).sqlFunctions[0];
+    expect(fn(false)?.metadataCopies).toHaveLength(1);
+    expect(fn(true)?.metadataCopies).toBeUndefined();
+  });
+
+  it("reads enum labels without a prototype", () => {
+    const m = ok(snapshot({ enums: { Persona: ["buyer", "seller"] } }));
+    expect(m.enums?.persona).toEqual(["buyer", "seller"]);
+    expect(m.enums?.constructor).toBeUndefined();
+    expect(ok(snapshot()).enums).toBeUndefined();
+  });
+});

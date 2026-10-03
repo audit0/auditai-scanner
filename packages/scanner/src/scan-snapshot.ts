@@ -48,7 +48,7 @@ export interface SnapshotScanResult {
   coverageStatement: string;
   blocking: boolean;
   /**
-   * A rule threw during evaluation (REVIEW.md #1): its findings are missing from this report, so
+   * A rule threw during evaluation : its findings are missing from this report, so
    * a clean result here is not proof the database is clean. The message is in `summary.warnings`.
    */
   incomplete: boolean;
@@ -194,6 +194,8 @@ export function scanSnapshot(
     fileIgnores: {},
     warnings: snap.notes,
     sqlFunctions: snap.sqlFunctions,
+    ...(snap.sqlTriggers === undefined ? {} : { sqlTriggers: snap.sqlTriggers }),
+    ...(snap.enums === undefined ? {} : { enums: snap.enums }),
     storageBuckets: snap.storageBuckets,
     fromLiveDatabase: true,
     ...(snap.dataApiRefusesUnfilteredWrites === undefined
@@ -209,7 +211,7 @@ export function scanSnapshot(
   // that follows from the facts alone. Only headlines get a fix here — a lead is not a hole we found.
   // runRules never throws: a broken rule is caught internally and reported as a warning on `model`
   // (rule.ts). Nothing else touches `model.warnings` across this call, so any warning that appears
-  // here is that catch firing, and the scan below must not report itself as clean (REVIEW.md #1).
+  // here is that catch firing, and the scan below must not report itself as clean.
   const warningsBeforeRules = model.warnings.length;
   const ruleFindings = runRules(defaultRules, model, graph, {
     ...(opts.now === undefined ? {} : { now: opts.now }),

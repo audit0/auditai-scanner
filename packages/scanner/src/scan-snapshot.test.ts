@@ -332,11 +332,246 @@ describe("the query the user runs", () => {
       "call",
     ])
       expect(code, verb).not.toMatch(new RegExp(`\\b${verb}\\b`));
-    // Function source travels only for SECURITY DEFINER functions; for the rest, the names of the
-    // tables they change, read off the definition inside the database.
+    // Function source travels only for SECURITY DEFINER functions and the functions of the triggers
+    // the query lists; for the rest, the names of the tables they change, read off the definition
+    // inside the database.
     expect(SNAPSHOT_QUERY).toContain(
-      "case when pr.prosecdef then left(coalesce(pr.prosrc, ''), 8000) else null end",
+      "case when pr.prosecdef or w.watched then left(coalesce(pr.prosrc, ''), 8000) else null end",
     );
+    // Only triggers on auth.users and BEFORE triggers on public, enabled ones.
+    expect(SNAPSHOT_QUERY).toContain("tg.tgenabled in ('O', 'A')");
+    // INSERT triggers on auth.users; BEFORE INSERT or UPDATE triggers on public; the same filter
+    // decides whose function source is sent.
+    expect(SNAPSHOT_QUERY).toContain(
+      "(tn.nspname = 'auth' and tc.relname = 'users' and (tg.tgtype::int & 4) = 4)",
+    );
+    expect(SNAPSHOT_QUERY).toContain(
+      "(tn.nspname = 'public' and (tg.tgtype::int & 2) = 2 and (tg.tgtype::int & 20) <> 0)",
+    );
+    expect(SNAPSHOT_QUERY.match(/tg\.tgenabled in \('O', 'A'\)/g)).toHaveLength(2);
     expect(SNAPSHOT_QUERY).not.toMatch(/'def'|'definition'/);
+  });
+});
+
+describe("rules that need to see a guard", () => {
+  // The vulnerable database of fixture 047, as the product's query returns it (evals/scripts/
+  // live-snapshots.sh): profiles.role decides admin, and an own-row UPDATE policy leaves it free.
+  const taken = new URL(
+    "../../../evals/fixtures/047-self-assignable-role-column/live-snapshot/vulnerable.json",
+    import.meta.url,
+  );
+  const S6 = "supabase.self-assignable-role-column";
+
+  it("judge a snapshot that lists the triggers", () => {
+    const ids = reported(readFileSync(taken, "utf8")).map((f) => f.ruleId);
+    expect(ids).toContain(S6);
+  });
+
+  it("stay silent on one taken before the query read triggers", () => {
+    const { triggers: _, ...older } = JSON.parse(readFileSync(taken, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    const ids = reported(JSON.stringify(older)).map((f) => f.ruleId);
+    expect(ids).not.toContain(S6);
+  });
+});
+
+describe("S6, S7 and S8 on a live snapshot: what the review of 3 October 2026 found", () => {
+  const S6 = "supabase.self-assignable-role-column";
+  const S7 = "supabase.role-from-signup-metadata";
+  const OWN = "(id = auth.uid())";
+  const grants = ["SELECT", "INSERT", "UPDATE", "DELETE"].flatMap((privilege) => [
+    { grantee: "anon", privilege },
+    { grantee: "authenticated", privilege },
+  ]);
+  const profiles = (over: Record<string, unknown> = {}) => ({
+    schema: "public",
+    name: "profiles",
+    rlsEnabled: true,
+    kind: "table",
+    hasRows: true,
+    columns: [
+      { name: "id", type: "uuid", notNull: true, hasDefault: false, references: null },
+      { name: "role", type: "text", notNull: false, hasDefault: true, references: null },
+    ],
+    grants,
+    columnGrants: [],
+    ...over,
+  });
+  const policy = (
+    name: string,
+    command: string,
+    using: string,
+    withCheck: string | null = null,
+  ) => ({
+    schema: "public",
+    table: "profiles",
+    name,
+    permissive: "PERMISSIVE",
+    roles: "{authenticated}",
+    command,
+    using,
+    withCheck,
+  });
+  const isAdmin = {
+    schema: "public",
+    name: "is_admin",
+    securityDefiner: true,
+    arguments: "",
+    identity: "",
+    returns: "boolean",
+    executeGrants: ["PUBLIC"],
+    body: "select exists (select 1 from public.profiles where id = auth.uid() and role = 'admin')",
+  };
+  const signup = (body: string) => ({
+    schema: "public",
+    name: "handle_new_user",
+    securityDefiner: true,
+    arguments: "",
+    identity: "",
+    returns: "trigger",
+    executeGrants: ["PUBLIC"],
+    body,
+  });
+  const base = (over: Record<string, unknown> = {}) =>
+    snapshot({
+      tables: [profiles()],
+      policies: [
+        policy("read own", "SELECT", OWN),
+        policy("update own", "UPDATE", OWN),
+        policy("insert own", "INSERT", OWN, OWN),
+      ],
+      functions: [isAdmin],
+      triggers: [],
+      enums: {},
+      ...over,
+    });
+  const hits = (json: string, ruleId: string) => reported(json).filter((f) => f.ruleId === ruleId);
+  const guard = (body: string, bodyTruncated = false) => ({
+    functions: [
+      isAdmin,
+      {
+        schema: "public",
+        name: "keep_role",
+        securityDefiner: false,
+        arguments: "",
+        identity: "",
+        returns: "trigger",
+        executeGrants: ["PUBLIC"],
+        body,
+        bodyTruncated,
+      },
+    ],
+    triggers: [
+      {
+        schema: "public",
+        table: "profiles",
+        name: "keep_role",
+        timing: "before",
+        events: ["update"],
+        columns: [],
+        functionSchema: "public",
+        function: "keep_role",
+        securityDefiner: false,
+      },
+    ],
+  });
+
+  it("reports the plain case", () => {
+    expect(hits(base(), S6)).toHaveLength(1);
+  });
+
+  it("is held back by a BEFORE trigger the database reports", () => {
+    const body =
+      "begin if new.role is distinct from old.role then raise exception 'no'; end if; return new; end";
+    expect(hits(base(guard(body)), S6)).toEqual([]);
+  });
+
+  it("assumes a trigger whose body was cut holds every column", () => {
+    // The first 8,000 characters are a comment; the guard came after the cut.
+    const cut = `/* ${"x".repeat(7_990)}`;
+    expect(hits(base(guard(cut, true)), S6)).toEqual([]);
+    expect(hits(base(guard(cut, false)), S6)).toHaveLength(1);
+  });
+
+  it("reads the policy form Postgres stores for (select auth.uid())", () => {
+    const stored = "(( SELECT auth.uid() AS uid) = id)";
+    const json = base({
+      policies: [
+        policy("read own", "SELECT", stored),
+        policy("update own", "UPDATE", stored),
+        policy("insert own", "INSERT", stored, stored),
+      ],
+    });
+    expect(hits(json, S6)).toHaveLength(1);
+  });
+
+  it("makes rows alone a candidate with its caveat", () => {
+    const json = base({
+      policies: [policy("read own", "SELECT", OWN), policy("update own", "UPDATE", OWN)],
+    });
+    const [f] = hits(json, S6);
+    expect(f?.status).toBe("candidate");
+    expect(f?.evidence[0]?.summary).toContain("the snapshot only says the table holds rows");
+    expect(hits(base(), S6)[0]?.status).toBe("likely");
+    // An empty table with no way to get a row: nothing to rewrite.
+    const empty = base({
+      tables: [profiles({ hasRows: false })],
+      policies: [policy("read own", "SELECT", OWN), policy("update own", "UPDATE", OWN)],
+    });
+    expect(hits(empty, S6)).toEqual([]);
+  });
+
+  it("lets an enum that cannot hold an admin-like value keep S7 quiet", () => {
+    const body =
+      "begin insert into public.profiles (id, role) values (new.id, (new.raw_user_meta_data ->> 'role')::persona); return new; end";
+    const json = (labels: string[]) =>
+      base({
+        tables: [
+          profiles({
+            columns: [
+              { name: "id", type: "uuid", notNull: true, hasDefault: false, references: null },
+              { name: "role", type: "persona", notNull: false, hasDefault: true, references: null },
+            ],
+          }),
+        ],
+        functions: [isAdmin, signup(body)],
+        enums: { persona: labels },
+        triggers: [
+          {
+            schema: "auth",
+            table: "users",
+            name: "on_auth_user_created",
+            timing: "after",
+            events: ["insert"],
+            columns: [],
+            functionSchema: "public",
+            function: "handle_new_user",
+            securityDefiner: true,
+          },
+        ],
+      });
+    expect(hits(json(["buyer", "seller"]), S7)).toEqual([]);
+    expect(hits(json(["member", "admin"]), S7)).toHaveLength(1);
+  });
+
+  it("reads one function shared by thousands of triggers once", () => {
+    const body = Array.from({ length: 200 }, (_, i) => `new.c${i} := old.c${i};`).join(" ");
+    const triggers = Array.from({ length: 5_000 }, (_, i) => ({
+      schema: "public",
+      table: `t${i}`,
+      name: `g${i}`,
+      timing: "before",
+      events: ["update"],
+      columns: [],
+      functionSchema: "public",
+      function: "keep_role",
+      securityDefiner: false,
+    }));
+    const json = base({ ...guard(body), triggers });
+    const started = Date.now();
+    expect(scanSnapshot(json, { now: NOW }).ok).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });

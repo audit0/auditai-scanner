@@ -6,8 +6,23 @@
  * Only catalog metadata leaves the database: table and column names, whether RLS is on, the policies
  * with their roles and conditions, who may execute which function, the storage buckets. The source of
  * a function is included only for SECURITY DEFINER functions — the ones that run with more rights than
- * their caller and so are the only ones whose body the rules judge. For every other function the
+ * their caller — and for the functions of the triggers the query lists. For every other function the
  * query sends whether its body reads the caller's identity and the names of the tables it changes.
+ *
+ * `triggers` are the enabled INSERT triggers on auth.users and the enabled BEFORE INSERT or UPDATE
+ * triggers on tables of public: the only ones that decide what a row may hold. A BEFORE trigger is the one thing besides a policy and a
+ * column privilege that can stop a user from rewriting the role or the credits on their own row, and
+ * a trigger on auth.users decides what a new account starts with (S6, S7, S8). The function source of
+ * each is sent so the engine reads which columns it holds back; a function outside public, which the
+ * `functions` list does not carry, sends it on the trigger itself. A body is cut at 8,000 characters,
+ * and `bodyTruncated` says so: a guard past the cut is unseen, so the engine assumes the trigger holds
+ * every column rather than none. `columnGrants` name the column. `enums` are the labels of the enum
+ * types in public, so a column whose type cannot hold an admin-like value is not taken for a role.
+ *
+ * `hasRows` says only whether a table holds any row, from the planner's estimate and the statistics
+ * counters, never by reading one. A user can rewrite their own row only where rows exist; in a
+ * repository scan the code that creates them is visible, in a snapshot it is not, so this stands in.
+ * False can be wrong after a statistics reset, which only makes the rules quieter.
  *
  * Grants are read from the ACLs in pg_class and pg_proc, not from information_schema: the
  * information_schema views list only grants to roles the current user belongs to, so the same query
@@ -36,10 +51,13 @@
  */
 export const SNAPSHOT_QUERY = `-- Audit AI: a read-only snapshot of what your database lets people do.
 -- It reads names and rules: tables, whether row level security is on, policies and their
--- conditions, who may run which function, storage buckets, and the source code of SECURITY DEFINER
--- functions (the ones that run with their owner's rights), which tables each view selects from and
+-- conditions, who may run which function, storage buckets, the source code of SECURITY DEFINER
+-- functions (the ones that run with their owner's rights) and of the trigger functions that run on
+-- sign-up or before a row is inserted or updated, the values of your enum types, which tables each
+-- view selects from and
 -- whether it runs with the caller's rights, the names of the tables other functions
--- change, and whether the API refuses an update or delete without a filter (safeupdate). It writes
+-- change, whether each table has any rows at all (from the planner's statistics, not by reading
+-- them), and whether the API refuses an update or delete without a filter (safeupdate). It writes
 -- nothing, changes nothing, and reads no row of your data. Run it, look at the result, then decide
 -- whether to paste it.
 select jsonb_build_object(
@@ -49,6 +67,8 @@ select jsonb_build_object(
   'tables', (
     select coalesce(jsonb_agg(jsonb_build_object(
       'schema', n.nspname, 'name', c.relname, 'rlsEnabled', c.relrowsecurity, 'rlsForced', c.relforcerowsecurity,
+      'hasRows', case when c.relkind in ('r','p') then c.reltuples > 0 or pg_stat_get_live_tuples(c.oid) > 0
+                                                       or pg_stat_get_tuples_inserted(c.oid) > 0 end,
       'kind', case c.relkind when 'r' then 'table' when 'v' then 'view' when 'm' then 'matview' when 'p' then 'partitioned' else c.relkind::text end,
       'securityInvoker', case when c.relkind = 'v' then coalesce((select lower(o.option_value) in ('on','true','t','yes','y','1')
                                                                    from pg_options_to_table(c.reloptions) o
@@ -84,7 +104,7 @@ select jsonb_build_object(
                    and a.privilege_type <> 'MAINTAIN'),
       'columnGrants', (select coalesce(jsonb_agg(distinct jsonb_build_object(
                          'grantee', case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end,
-                         'privilege', x.privilege_type)), '[]'::jsonb)
+                         'privilege', x.privilege_type, 'column', ca.attname)), '[]'::jsonb)
                        from pg_attribute ca cross join lateral aclexplode(ca.attacl) x
                        where ca.attrelid = c.oid and ca.attnum > 0 and not ca.attisdropped and ca.attacl is not null
                          and (x.grantee = 0 or pg_get_userbyid(x.grantee) in ('anon','authenticated')))
@@ -105,7 +125,8 @@ select jsonb_build_object(
       'securityDefiner', pr.prosecdef, 'returns', pg_get_function_result(pr.oid),
       'arguments', pg_get_function_arguments(pr.oid),
       'identity', pg_get_function_identity_arguments(pr.oid),
-      'body', case when pr.prosecdef then left(coalesce(pr.prosrc, ''), 8000) else null end,
+      'body', case when pr.prosecdef or w.watched then left(coalesce(pr.prosrc, ''), 8000) else null end,
+      'bodyTruncated', case when pr.prosecdef or w.watched then length(coalesce(pr.prosrc, '')) > 8000 end,
       'readsCaller', coalesce(pr.prosrc, '') ~* 'auth\\.(uid|jwt|email)\\s*\\(|current_setting\\s*\\(\\s*''request\\.jwt',
       'executeGrants', (select coalesce(jsonb_agg(distinct case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end), '[]'::jsonb)
                         from aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) a
@@ -119,7 +140,41 @@ select jsonb_build_object(
     from pg_proc pr join pg_namespace n on n.oid = pr.pronamespace
     cross join lateral (select case when pr.prosecdef then null
                                     else regexp_replace(pg_get_functiondef(pr.oid), '/\\*([^*]|\\*+[^*/])*\\*+/|--[^\\n]*', ' ', 'g') end as def) d
+    cross join lateral (select exists (select 1 from pg_trigger tg
+                                       join pg_class tc on tc.oid = tg.tgrelid
+                                       join pg_namespace tn on tn.oid = tc.relnamespace
+                                       where tg.tgfoid = pr.oid and not tg.tgisinternal and tg.tgenabled in ('O', 'A')
+                                         and ((tn.nspname = 'auth' and tc.relname = 'users' and (tg.tgtype::int & 4) = 4)
+                                              or (tn.nspname = 'public' and (tg.tgtype::int & 2) = 2 and (tg.tgtype::int & 20) <> 0))) as watched) w
     where n.nspname = 'public' and pr.prokind = 'f'
+  ),
+  'triggers', (
+    select coalesce(jsonb_agg(jsonb_build_object(
+      'schema', tn.nspname, 'table', tc.relname, 'name', tg.tgname,
+      'timing', case when (tg.tgtype::int & 2) = 2 then 'before' when (tg.tgtype::int & 64) = 64 then 'instead of' else 'after' end,
+      'events', (select coalesce(jsonb_agg(e.name order by e.bit), '[]'::jsonb)
+                 from (values (4, 'insert'), (8, 'delete'), (16, 'update'), (32, 'truncate')) e(bit, name)
+                 where (tg.tgtype::int & e.bit) = e.bit),
+      'columns', (select coalesce(jsonb_agg(a.attname order by a.attnum), '[]'::jsonb)
+                  from pg_attribute a where a.attrelid = tg.tgrelid and a.attnum = any(tg.tgattr::int2[])),
+      'functionSchema', fn.nspname, 'function', fp.proname, 'securityDefiner', fp.prosecdef,
+      'functionBody', case when fn.nspname <> 'public' then left(coalesce(fp.prosrc, ''), 8000) end,
+      'functionBodyTruncated', case when fn.nspname <> 'public' then length(coalesce(fp.prosrc, '')) > 8000 end
+    ) order by tn.nspname, tc.relname, tg.tgname), '[]'::jsonb)
+    from pg_trigger tg
+    join pg_class tc on tc.oid = tg.tgrelid
+    join pg_namespace tn on tn.oid = tc.relnamespace
+    join pg_proc fp on fp.oid = tg.tgfoid
+    join pg_namespace fn on fn.oid = fp.pronamespace
+    where not tg.tgisinternal and tg.tgenabled in ('O', 'A')
+      and ((tn.nspname = 'auth' and tc.relname = 'users' and (tg.tgtype::int & 4) = 4)
+           or (tn.nspname = 'public' and (tg.tgtype::int & 2) = 2 and (tg.tgtype::int & 20) <> 0))
+  ),
+  'enums', (
+    select coalesce(jsonb_object_agg(x.typname, x.labels), '{}'::jsonb)
+    from (select t.typname, jsonb_agg(e.enumlabel order by e.enumsortorder) as labels
+          from pg_type t join pg_enum e on e.enumtypid = t.oid join pg_namespace n on n.oid = t.typnamespace
+          where n.nspname = 'public' group by t.typname) x
   ),
   'apiSettings', (
     select coalesce(jsonb_agg(x.setting order by x.rank), '[]'::jsonb)

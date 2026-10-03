@@ -86,7 +86,7 @@ describe("runRules", () => {
     runRules([brokenA, brokenB], model, graph, { now: "2026-09-28T00:00:00Z" });
 
     // scan.ts and scan-snapshot.ts treat any growth of `model.warnings` across this call as proof
-    // that a rule crashed (REVIEW.md #1): nothing else touches `model.warnings` here.
+    // that a rule crashed : nothing else touches `model.warnings` here.
     expect(model.warnings.length - warningsBefore).toBe(2);
   });
 });

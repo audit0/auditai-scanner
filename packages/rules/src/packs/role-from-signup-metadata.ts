@@ -4,7 +4,6 @@ import {
   isRoleValue,
   type RlsTable,
   recursivePolicies,
-  SNAPSHOT_REF,
   scopeColumnsIn,
 } from "@auditai/parser";
 import type { Rule, RuleContext } from "../rule.js";
@@ -23,7 +22,7 @@ import { sqlFunctionsOf } from "./sql-functions.js";
  *
  * Silent when the value is chosen among literals (CASE, IN), when a BEFORE INSERT trigger on the
  * target table holds the column back, when the column is an enum with no admin-like label, and on a
- * live snapshot, which carries no triggers.
+ * live snapshot taken before the query read triggers (it lists none on auth.users).
  */
 /** Enum labels that can carry a privilege (`tenant_admin`, `store_manager`, `platform_owner`). */
 const PRIVILEGED_LABEL = /admin|owner|super|manager|staff|moderator|operator|root/i;
@@ -50,7 +49,7 @@ export const roleFromSignupMetadata: Rule = {
     const out: Finding[] = [];
     for (const fn of sqlFunctionsOf(ctx.model)) {
       const trigger = signup.get(fn.name);
-      if (!trigger || fn.location.file === SNAPSHOT_REF.file) continue;
+      if (!trigger) continue;
       for (const copy of fn.metadataCopies ?? []) {
         const src = sources.get(`${copy.table}.${copy.column}`);
         if (!src) {

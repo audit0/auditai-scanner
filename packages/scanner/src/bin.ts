@@ -75,7 +75,7 @@ function main(argv: string[]): number {
       values.json ? `${JSON.stringify(out.result, null, 2)}\n` : formatSnapshotText(out.result),
     );
     // A rule that crashed makes this report incomplete regardless of --fail-on: a security scan
-    // must never exit 0 on a scan it did not finish (REVIEW.md #1).
+    // must never exit 0 on a scan it did not finish.
     return reachesFailOn(out.result.findings, failOn as FindingStatus) || out.result.incomplete
       ? 1
       : 0;
@@ -94,7 +94,7 @@ function main(argv: string[]): number {
     values.json ? `${JSON.stringify(result, null, 2)}\n` : formatScanText(result),
   );
   // A rule that crashed makes this report incomplete regardless of --fail-on: a security scan must
-  // never exit 0 on a scan it did not finish (REVIEW.md #1).
+  // never exit 0 on a scan it did not finish.
   return reachesFailOn(result.findings, failOn as FindingStatus) || result.incomplete ? 1 : 0;
 }
 

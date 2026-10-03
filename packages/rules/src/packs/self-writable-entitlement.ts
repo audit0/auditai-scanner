@@ -4,11 +4,16 @@ import {
   type FileRef,
   type RlsTable,
   recursivePolicies,
-  SNAPSHOT_REF,
 } from "@auditai/parser";
 import type { Rule, RuleContext } from "../rule.js";
-import { type OpenPath, rowsGetCreated, selfWritePath } from "./self-assignable-role.js";
-import { sqlFunctionsOf } from "./sql-functions.js";
+import {
+  ONLY_ROWS_NOTE,
+  type OpenPath,
+  onlyRowsSeen,
+  rowsGetCreated,
+  selfWritePath,
+} from "./self-assignable-role.js";
+import { sqlFunctionsOf, triggersUnknown } from "./sql-functions.js";
 
 /**
  * S8. A column of the caller's own row holds what they paid for or may spend (credits, a balance,
@@ -20,7 +25,7 @@ import { sqlFunctionsOf } from "./sql-functions.js";
  *
  * A column name alone is not enough (a corpus scan found 206 self-writable columns with such names,
  * mostly meal plans and game points): without a decision on it the rule stays silent. Silent too on
- * the controls S6 cannot see (altered policies, live snapshots), where no one ever creates the rows,
+ * the controls S6 cannot see (altered policies, snapshots without triggers), where no one ever creates the rows,
  * and where no package.json depends on Supabase. Points, coins and gems are reported at medium: in the
  * repositories read they were game currencies more often than paid ones.
  */
@@ -33,12 +38,11 @@ export const selfWritableEntitlementColumn: Rule = {
   confidence: 0.7,
   cwe: ["CWE-863", "CWE-840"],
   evaluate(ctx) {
-    if (ctx.model.supabaseClientAbsent) return [];
+    if (ctx.model.supabaseClientAbsent || triggersUnknown(ctx.model)) return [];
     const out: Finding[] = [];
     for (const src of entitlementSources(ctx).values()) {
       const t = ctx.model.tables.find((x) => x.table === src.table);
-      if (!t || t.table.includes(".") || !t.rlsEnabled || t.location.file === SNAPSHOT_REF.file)
-        continue;
+      if (!t || t.table.includes(".") || !t.rlsEnabled) continue;
       if (!t.columns.includes(src.column)) continue;
       if (!rowsGetCreated(ctx, t)) continue;
       const open = selfWritePath(t, src.column, ctx.model.sqlTriggers ?? []);
@@ -143,6 +147,7 @@ function buildFinding(
       ? ` Trigger ${inert.map((tr) => `${tr.name} (${tr.location.file}:${tr.location.line})`).join(" and ")} looks like a guard but does nothing: its function is SECURITY DEFINER and returns first unless current_user is a signed-in role, and inside SECURITY DEFINER current_user is the function's owner.`
       : "";
   const recursive = recursivePolicies(t);
+  const rowsOnly = onlyRowsSeen(ctx, t);
   const recursionNote =
     recursive.length > 0
       ? ` Caveat: policy ${recursive.map((n) => `"${n}"`).join(" and ")} on public.${t.table} reads public.${t.table} itself, so as the migrations stand Postgres answers this request with "infinite recursion detected in policy" (42P17). A working application means the live policies differ: read them (select * from pg_policies where tablename = '${t.table}') before trusting or dismissing this finding.`
@@ -155,9 +160,9 @@ function buildFinding(
   return {
     id: ctx.nextId(),
     ruleId: rule.id,
-    status: recursive.length > 0 ? "candidate" : "likely",
+    status: recursive.length > 0 || rowsOnly ? "candidate" : "likely",
     severity: GAME_CURRENCY.test(src.column) ? "medium" : rule.severity,
-    confidence: recursive.length > 0 ? 0.5 : rule.confidence,
+    confidence: recursive.length > 0 || rowsOnly ? 0.5 : rule.confidence,
     cwe: rule.cwe,
     createdAt: ctx.now,
     updatedAt: ctx.now,
@@ -169,7 +174,7 @@ function buildFinding(
     evidence: [
       {
         kind: "rule",
-        summary: `public.${col} holds what the user paid for or may spend, and the server decides on it: ${src.via.join("; ")}. ${how}, so any signed-up user gives themselves credits, a balance or a plan with one request to ${endpoint} using their own token.${inertNote}${recursionNote} Revoke UPDATE on the table from authenticated and grant back only the columns users may edit, or add WITH CHECK that keeps ${src.column} unchanged; change it only in the payment webhook (service role) or a SECURITY DEFINER function that checks the caller, and cover INSERT too if a trigger guards it.`,
+        summary: `public.${col} holds what the user paid for or may spend, and the server decides on it: ${src.via.join("; ")}. ${how}, so any signed-up user gives themselves credits, a balance or a plan with one request to ${endpoint} using their own token.${inertNote}${recursionNote}${rowsOnly ? ONLY_ROWS_NOTE : ""} Revoke UPDATE on the table from authenticated and grant back only the columns users may edit, or add WITH CHECK that keeps ${src.column} unchanged; change it only in the payment webhook (service role) or a SECURITY DEFINER function that checks the caller, and cover INSERT too if a trigger guards it.`,
         locations: locations(
           ...open.policies.map((p) => p.location),
           ...inert.map((tr) => tr.location),

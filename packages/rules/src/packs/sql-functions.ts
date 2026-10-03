@@ -10,6 +10,16 @@ export function sqlFunctionsOf(model: ProjectModel): readonly SqlFunctionInfo[] 
   return model.sqlFunctions ?? [];
 }
 
+/**
+ * A live-database snapshot taken before the query read triggers. A BEFORE trigger may be the only
+ * thing that keeps a user from rewriting a column of their own row, so the rules that conclude "no
+ * guard" stay silent on such a snapshot instead of assuming there is none. A repository scan always
+ * knows its triggers: the migrations it read are all there is.
+ */
+export function triggersUnknown(model: ProjectModel): boolean {
+  return model.fromLiveDatabase === true && model.sqlTriggers === undefined;
+}
+
 /** Storage buckets created by the migrations, as the parser read them. */
 export function storageBucketsOf(model: ProjectModel): readonly StorageBucket[] {
   return model.storageBuckets ?? [];

@@ -6,11 +6,10 @@ import {
   ROLE_COLUMN,
   recursivePolicies,
   roleColumnsIn,
-  SNAPSHOT_REF,
   type SqlTrigger,
 } from "@auditai/parser";
 import type { Rule, RuleContext } from "../rule.js";
-import { sqlFunctionsOf } from "./sql-functions.js";
+import { sqlFunctionsOf, triggersUnknown } from "./sql-functions.js";
 
 /**
  * S6. A column of the caller's own row decides a privilege (a role check in a route or server
@@ -22,7 +21,7 @@ import { sqlFunctionsOf } from "./sql-functions.js";
  *
  * Silent where it cannot see the controls: a policy an ALTER POLICY changed is not concluded from,
  * a WITH CHECK or restrictive policy that names the column counts as holding it, and a live snapshot
- * (which carries no triggers) is not judged at all. Silent too where the user never has a row to
+ * taken before the query read triggers is not judged at all. Silent too where the user never has a row to
  * rewrite (nothing inserts into the table: no function, no INSERT policy, no service-role insert in
  * the app), and where no package.json depends on Supabase (the SQL is left over from another stack).
  */
@@ -35,14 +34,13 @@ export const selfAssignableRoleColumn: Rule = {
   confidence: 0.8,
   cwe: ["CWE-269", "CWE-863"],
   evaluate(ctx) {
-    if (ctx.model.supabaseClientAbsent) return [];
+    if (ctx.model.supabaseClientAbsent || triggersUnknown(ctx.model)) return [];
     const sources = privilegeSources(ctx);
     const out: Finding[] = [];
     for (const src of sources.values()) {
       const t = ctx.model.tables.find((x) => x.table === src.table);
       // Other schemas are not exposed through the Data API by default.
-      if (!t || t.table.includes(".") || !t.rlsEnabled || t.location.file === SNAPSHOT_REF.file)
-        continue;
+      if (!t || t.table.includes(".") || !t.rlsEnabled) continue;
       if (!t.columns.includes(src.column)) continue;
       if (!rowsGetCreated(ctx, t)) continue;
       const open = selfWritePath(t, src.column, ctx.model.sqlTriggers ?? []);
@@ -58,9 +56,27 @@ export const selfAssignableRoleColumn: Rule = {
  * trigger on another table), a permissive INSERT policy for signed-in users, or an insert or upsert
  * from the app through the service role, a direct database connection or a client the parser could
  * not resolve. With none of these no user
- * ever owns a row there (Battalion-Store, liberia-chinese in the sixth blind sample).
+ * ever owns a row there (Battalion-Store, liberia-chinese in the sixth blind sample). A live snapshot
+ * carries no application code, so there a table that already holds rows counts as well.
  */
 export function rowsGetCreated(ctx: RuleContext, t: RlsTable): boolean {
+  // A live database answers directly; the code that creates the rows is not in a snapshot.
+  return t.hasRows === true || rowsCreatedByAPath(ctx, t);
+}
+
+/**
+ * Only the table's rows say users have rows there: nothing the scan can read creates them (no
+ * function writes the table, no INSERT policy, no app code in a snapshot). Rows an owner seeded by
+ * hand, an admin's own, fit too, so such a finding is a candidate with that caveat.
+ */
+export function onlyRowsSeen(ctx: RuleContext, t: RlsTable): boolean {
+  return t.hasRows === true && !rowsCreatedByAPath(ctx, t);
+}
+
+export const ONLY_ROWS_NOTE =
+  " Caveat: nothing in the database shows how ordinary users get a row here (no INSERT policy, sign-up trigger or function writes the table); the snapshot only says the table holds rows. If those rows are an admin's own or were seeded by hand, this does not apply.";
+
+function rowsCreatedByAPath(ctx: RuleContext, t: RlsTable): boolean {
   if (sqlFunctionsOf(ctx.model).some((f) => (f.writes ?? []).includes(t.table))) return true;
   if (
     t.policyDetails.some(
@@ -162,7 +178,8 @@ const CODE_ROLE_COLUMN = new RegExp(
   "i",
 );
 
-const IDENTITY = String.raw`\(?\s*(?:select\s+)?auth\s*\.\s*(?:uid|email)\s*\(\s*\)\s*\)?(?:\s*::\s*\w+)?`;
+// Postgres stores `(select auth.uid())` as `( SELECT auth.uid() AS uid)`, which a live snapshot reports.
+const IDENTITY = String.raw`\(?\s*(?:select\s+)?auth\s*\.\s*(?:uid|email)\s*\(\s*\)(?:\s+as\s+\w+)?\s*\)?(?:\s*::\s*\w+)?`;
 const COLUMN = String.raw`(?:"?[A-Za-z_][\w$]*"?\s*\.\s*)?"?[A-Za-z_][\w$]*"?(?:\s*::\s*\w+)?`;
 const DIRECT = new RegExp(`${COLUMN}\\s*=\\s*${IDENTITY}|${IDENTITY}\\s*=\\s*${COLUMN}`, "i");
 
@@ -194,7 +211,7 @@ function withoutSubqueries(expr: string): string {
         }
       }
       const group = expr.slice(i, j + 1);
-      out += /^\(\s*select\s+auth\s*\.\s*(?:uid|email)\s*\(\s*\)\s*\)$/i.test(group)
+      out += /^\(\s*select\s+auth\s*\.\s*(?:uid|email)\s*\(\s*\)(?:\s+as\s+\w+)?\s*\)$/i.test(group)
         ? group
         : "(true)";
       i = j + 1;
@@ -293,7 +310,7 @@ function buildFinding(
     open.how === "update" ? `PATCH /rest/v1/${t.table}` : `DELETE + POST /rest/v1/${t.table}`;
   const how =
     open.how === "update"
-      ? `Policy ${policyList} lets a signed-in user update their own row of public.${t.table}, and neither its WITH CHECK nor a column privilege nor a BEFORE UPDATE trigger in the migrations holds ${src.column} back`
+      ? `Policy ${policyList} lets a signed-in user update their own row of public.${t.table}, and neither its WITH CHECK nor a column privilege nor a BEFORE UPDATE trigger holds ${src.column} back`
       : `The update path is closed, but ${policyList} let a signed-in user delete their own row of public.${t.table} and insert it again, and no BEFORE INSERT trigger or column privilege holds ${src.column} back`;
   const event = open.how === "update" ? "update" : "insert";
   const inert = (ctx.model.sqlTriggers ?? []).filter(
@@ -307,6 +324,7 @@ function buildFinding(
   // with 42P17, and Supabase refuses unfiltered ones: the live policies must differ. The missing
   // WITH CHECK most likely survives there, but the finding cannot say so from the files.
   const recursive = recursivePolicies(t);
+  const rowsOnly = onlyRowsSeen(ctx, t);
   const recursionNote =
     recursive.length > 0
       ? ` Caveat: policy ${recursive.map((n) => `"${n}"`).join(" and ")} on public.${t.table} reads public.${t.table} itself, so as the migrations stand Postgres answers this request, and every check that reads the table under RLS, with "infinite recursion detected in policy" (42P17). A working application means the live policies differ: read them (select * from pg_policies where tablename = '${t.table}') before trusting or dismissing this finding.`
@@ -319,9 +337,9 @@ function buildFinding(
   return {
     id: ctx.nextId(),
     ruleId: rule.id,
-    status: recursive.length > 0 ? "candidate" : "likely",
+    status: recursive.length > 0 || rowsOnly ? "candidate" : "likely",
     severity: rule.severity,
-    confidence: recursive.length > 0 ? 0.5 : rule.confidence,
+    confidence: recursive.length > 0 || rowsOnly ? 0.5 : rule.confidence,
     cwe: rule.cwe,
     createdAt: ctx.now,
     updatedAt: ctx.now,
@@ -333,7 +351,7 @@ function buildFinding(
     evidence: [
       {
         kind: "rule",
-        summary: `public.${col} decides a privilege: it is read by ${src.via.join("; ")}. ${how}, so any signed-up user sets it to an admin value with one request to ${endpoint} using their own token, and passes every check that reads it.${inertNote}${recursionNote} Add WITH CHECK that keeps ${src.column} unchanged, revoke UPDATE on the table from authenticated and grant back only the columns users may edit, or keep roles in a table or app_metadata only the server writes; a trigger must cover INSERT as well as UPDATE.`,
+        summary: `public.${col} decides a privilege: it is read by ${src.via.join("; ")}. ${how}, so any signed-up user sets it to an admin value with one request to ${endpoint} using their own token, and passes every check that reads it.${inertNote}${recursionNote}${rowsOnly ? ONLY_ROWS_NOTE : ""} Add WITH CHECK that keeps ${src.column} unchanged, revoke UPDATE on the table from authenticated and grant back only the columns users may edit, or keep roles in a table or app_metadata only the server writes; a trigger must cover INSERT as well as UPDATE.`,
         locations: locations(
           ...open.policies.map((p) => p.location),
           ...inert.map((tr) => tr.location),
