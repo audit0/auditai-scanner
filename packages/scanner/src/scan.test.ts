@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { formatScanText } from "./format.js";
+import { ENTERPRISE_LINE, formatScanText } from "./format.js";
 import { runScan, ScanError, summarize } from "./scan.js";
 
 const fixture = (variant: "vulnerable" | "secure"): string =>
@@ -41,6 +41,7 @@ describe("audit scan", () => {
       "Checked 1 risk in class authorization/RLS. Verified: 0. Confirmed (no sandbox): 0. Unverified: 0.",
     );
     expect(text).toContain("No blocking findings.");
+    expect(text.trimEnd().endsWith(ENTERPRISE_LINE)).toBe(true);
   });
 
   it("reports nothing on the secure fixture", () => {

@@ -1009,9 +1009,13 @@ export function finishFunctions(reg: FunctionRegistry): SqlFunctionInfo[] {
     if (writes.length > 0) info.writes = writes;
     const changes = changesOf(f.body);
     if (changes.length > 0) info.changes = changes;
-    const roleColumns = roleColumnsIn(f.body);
+    // Parameters defaulting to the caller (`user_id uuid default auth.uid()`) identify the caller.
+    const callerParams = (f.params ?? [])
+      .filter((x) => x.callerDefault && x.name !== null)
+      .map((x) => x.name as string);
+    const roleColumns = roleColumnsIn(f.body, callerParams);
     if (roleColumns.length > 0) info.roleColumns = roleColumns;
-    const scopeColumns = scopeColumnsIn(f.body);
+    const scopeColumns = scopeColumnsIn(f.body, callerParams);
     if (scopeColumns.length > 0) info.scopeColumns = scopeColumns;
     const entitlementColumns = entitlementColumnsIn(f.body);
     if (entitlementColumns.length > 0) info.entitlementColumns = entitlementColumns;

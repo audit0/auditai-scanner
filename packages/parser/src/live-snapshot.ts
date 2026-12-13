@@ -133,11 +133,14 @@ function parseArguments(text: string): {
   params: Array<{ name: string; type: string; default?: true }> | null;
   args: string;
   callerDefault: boolean;
+  /** Names of the parameters whose default reads the caller (`user_id uuid default auth.uid()`). */
+  callerParams: string[];
 } {
   const parts = splitTopLevel(text);
   const params: Array<{ name: string; type: string; default?: true }> = [];
   const types: string[] = [];
   let callerDefault = false;
+  const callerParams: string[] = [];
   let named = true;
   for (const part of parts) {
     const p = part.trim();
@@ -159,13 +162,14 @@ function parseArguments(text: string): {
     }
     const type = (m[2] ?? "").trim().toLowerCase();
     types.push(type);
+    if (def && CALLER_IN_BODY.test(def[1] ?? "")) callerParams.push((m[1] ?? "").toLowerCase());
     params.push({
       name: (m[1] ?? "").toLowerCase(),
       type,
       ...(def ? { default: true as const } : {}),
     });
   }
-  return { params: named ? params : null, args: types.join(", "), callerDefault };
+  return { params: named ? params : null, args: types.join(", "), callerDefault, callerParams };
 }
 
 /** Splits on commas that are not inside brackets or quotes. */
@@ -362,12 +366,17 @@ function authenticatedWrites(
  * functions of the triggers the snapshot lists; for every other function the body is empty and so
  * are these.
  */
-function bodyFacts(fn: SqlFunctionInfo, body: string, truncated: boolean): void {
+function bodyFacts(
+  fn: SqlFunctionInfo,
+  body: string,
+  truncated: boolean,
+  callerParams: readonly string[] = [],
+): void {
   const writes = writesOf(body);
   if (writes.length > 0) fn.writes = writes;
-  const roleColumns = roleColumnsIn(body);
+  const roleColumns = roleColumnsIn(body, callerParams);
   if (roleColumns.length > 0) fn.roleColumns = roleColumns;
-  const scopeColumns = scopeColumnsIn(body);
+  const scopeColumns = scopeColumnsIn(body, callerParams);
   if (scopeColumns.length > 0) fn.scopeColumns = scopeColumns;
   const entitlementColumns = entitlementColumnsIn(body);
   if (entitlementColumns.length > 0) fn.entitlementColumns = entitlementColumns;
@@ -384,7 +393,7 @@ function readFunction(v: unknown): SqlFunctionInfo | null {
   const bare = exact.toLowerCase();
   if (bare === "") return null;
   const body = str(v.body);
-  const { params, args, callerDefault } = parseArguments(str(v.arguments));
+  const { params, args, callerDefault, callerParams } = parseArguments(str(v.arguments));
   // The query sends a body only for SECURITY DEFINER functions; for the rest it sends `readsCaller`,
   // computed in the database with the same pattern, which is all the rules need from them.
   // The body is cut at 8,000 characters by the query; the flag is computed over the whole source, so
@@ -411,7 +420,7 @@ function readFunction(v: unknown): SqlFunctionInfo | null {
   }
   const tables = relationsIn(body);
   if (tables.length > 0) fn.tables = tables;
-  bodyFacts(fn, body, bool(v.bodyTruncated));
+  bodyFacts(fn, body, bool(v.bodyTruncated), callerParams);
   // Tables a function that is not SECURITY DEFINER updates, deletes from or merges into, as the
   // query reads them off its definition; `*` when it runs dynamic SQL next to such a word.
   const changes = [

@@ -11,12 +11,12 @@
 </p>
 
 <p align="center">
-  <a href="https://auditai.sh">Scan a repository</a> ·
+  <a href="https://auditai.sh/check">Free DB check</a> ·
+  <a href="https://auditai.sh/enterprise">Enterprise pentest</a> ·
   <a href="https://auditai.sh/r/demo">Sample report</a> ·
   <a href="https://auditai.sh/docs">Docs</a> ·
   <a href="https://auditai.sh/stats">Measured precision</a> ·
-  <a href="https://github.com/audit0/auditai-playground">Playground</a> ·
-  <a href="https://youtube.com/shorts/_0e0qbXlorI">Video</a>
+  <a href="https://github.com/audit0/auditai-playground">Playground</a>
 </p>
 
 <p align="center"><strong>Your AI writes code. This scanner finds the bug it ships most: one customer reading another customer's data.</strong></p>
@@ -405,15 +405,22 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for how to add a rule (always with a fi
 
 ## Roadmap for the open engine
 
-- Precision before breadth: the weakest rules above first, then a third blind sample on the engine
-  that ships.
-- More of the authorization family: realtime channels.
+- Precision before breadth: tighten the noisiest application-code rules and continue blind evaluations on unseen repositories.
+- More of the authorization family: realtime channels and broader Postgres view/trigger coverage.
 - Proposed migrations for more of the SQL class.
 - Better inter-procedural resolution (helpers that wrap `createClient`, shared query builders).
 
 Wider language and framework support is out of scope until this stack is covered deeply.
 
+## Enterprise penetration testing
+
+Preparing for SOC 2, an enterprise security review or due diligence on a Next.js + Supabase app?
+[Audit AI Enterprise](https://auditai.sh/enterprise) delivers a manual third-party penetration test
+on your staging environment across two tenants — CVSS 3.1 findings with HTTP proofs, a signed letter
+of attestation, and one re-test included (from $4,500, 10 business days, NDA before access).
+See the [sample report](https://auditai.sh/enterprise/sample-report) and [trust & data handling](https://auditai.sh/trust).
+
 ## License
 
-Apache-2.0. Built in public by [audit0](https://github.com/audit0). Product: [auditai.sh](https://auditai.sh).
-Security reports: security@auditai.sh.
+Apache-2.0. Maintained by [Audit AI](https://auditai.sh) ([audit0](https://github.com/audit0)).
+Security reports: security@auditai.sh · General inquiries: hello@auditai.sh.

@@ -217,3 +217,21 @@ export async function POST(req: Request) {
     expect(sqlOnly(BASE + UPDATE_OWN)[0]?.status).toBe("likely");
   });
 });
+
+describe("an is_admin() helper keyed by a parameter that defaults to the caller", () => {
+  // Modern-homes in the live-snapshot measurement of 4 October 2026: a real hole both scans missed on
+  // the SQL side, because `user_id` was not read as the caller.
+  const HELPER = BASE.replace(
+    `create function public.is_admin() returns boolean language sql security definer as $$
+  select exists (select 1 from public.profiles where id = auth.uid() and role = 'admin') $$;`,
+    // A function, not a string: in a replacement string `$$` means one `$`.
+    () => `create function public.is_admin(user_id uuid default auth.uid()) returns boolean language sql security definer as $$
+  select exists (select 1 from public.profiles where id = user_id and role = 'admin') $$;`,
+  );
+
+  it("is read as a privilege source", () => {
+    expect(HELPER).not.toBe(BASE);
+    const findings = sqlOnly(HELPER + UPDATE_OWN);
+    expect(findings.map((f) => f.ruleId)).toContain("supabase.self-assignable-role-column");
+  });
+});

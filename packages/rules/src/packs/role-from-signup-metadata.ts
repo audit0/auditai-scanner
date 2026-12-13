@@ -58,7 +58,7 @@ export const roleFromSignupMetadata: Rule = {
           continue;
         }
         const t = ctx.model.tables.find((x) => x.table === copy.table);
-        if (!t || !t.columns.includes(copy.column)) continue;
+        if (!t?.columns.includes(copy.column)) continue;
         // An enum that cannot hold an admin-like value makes the copy a persona, not a privilege.
         const type = t.columnInfo?.[t.columns.indexOf(copy.column)]?.type.replace(/\[\]$/, "");
         const labels = type === undefined ? undefined : enums[type];
@@ -189,7 +189,7 @@ function tenantFinding(
   triggers: readonly Trigger[],
 ): Finding[] {
   const t = ctx.model.tables.find((x) => x.table === copy.table);
-  if (!t || !t.columns.includes(copy.column)) return [];
+  if (!t?.columns.includes(copy.column)) return [];
   // A BEFORE INSERT trigger that overrides or checks the column (an invitation lookup that raises).
   const held = triggers.some(
     (tr) =>

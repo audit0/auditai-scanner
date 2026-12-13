@@ -662,3 +662,25 @@ describe("function facts in a live snapshot match the migration reader", () => {
     expect(ok(snapshot()).enums).toBeUndefined();
   });
 });
+
+describe("a parameter that defaults to the caller, in a live snapshot", () => {
+  it("makes the helper's role column a privilege source", () => {
+    const m = ok(
+      snapshot({
+        functions: [
+          {
+            schema: "public",
+            name: "is_admin",
+            securityDefiner: true,
+            arguments: "user_id uuid DEFAULT auth.uid()",
+            identity: "user_id uuid",
+            returns: "boolean",
+            executeGrants: ["PUBLIC"],
+            body: "select exists (select 1 from public.profiles where id = user_id and role = 'admin')",
+          },
+        ],
+      }),
+    );
+    expect(m.sqlFunctions[0]?.roleColumns).toEqual([{ table: "profiles", column: "role" }]);
+  });
+});

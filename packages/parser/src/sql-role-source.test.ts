@@ -187,3 +187,37 @@ describe("entitlementColumnsIn", () => {
     expect(entitlementColumnsIn("not sql (((")).toEqual([]);
   });
 });
+
+describe("forms the live-snapshot measurement of 4 October 2026 found missing", () => {
+  it("reads a policy whose FROM is a join Postgres printed in parentheses", () => {
+    const stored =
+      "select EXISTS ( SELECT 1 FROM (profiles p JOIN x ON ((x.id = p.id))) WHERE ((p.id = auth.uid()) AND (p.role = 'admin'::text)))";
+    expect(roleColumnsIn(stored)).toEqual([{ table: "profiles", column: "role" }]);
+    // A subquery in parentheses is still not a relation.
+    expect(
+      roleColumnsIn("select 1 from (select role from profiles) s where auth.uid() is not null"),
+    ).toEqual([]);
+  });
+
+  it("takes a parameter that defaults to the caller for the caller", () => {
+    const body =
+      "select exists (select 1 from public.profiles where id = user_id and role = 'admin')";
+    expect(roleColumnsIn(body)).toEqual([]);
+    expect(roleColumnsIn(body, ["user_id"])).toEqual([{ table: "profiles", column: "role" }]);
+    // Qualified, it is a column, not the parameter.
+    expect(
+      roleColumnsIn(
+        "select exists (select 1 from profiles p where p.user_id = 1 and p.role = 'admin')",
+        ["user_id"],
+      ),
+    ).toEqual([]);
+  });
+
+  it("does the same for tenant columns", () => {
+    const body = "select organisation_id from user_profiles where id = p_user";
+    expect(scopeColumnsIn(body)).toEqual([]);
+    expect(scopeColumnsIn(body, ["p_user"])).toEqual([
+      { table: "user_profiles", column: "organisation_id" },
+    ]);
+  });
+});

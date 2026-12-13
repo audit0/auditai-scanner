@@ -101,6 +101,17 @@ export function formatFinding(f: Finding): string {
   return lines.join("\n");
 }
 
+/**
+ * The one line about the paid pentest, printed under a text report with at least one finding that is
+ * not suppressed. Never in JSON output, never on a clean scan.
+ */
+export const ENTERPRISE_LINE =
+  "Need a pentest report for SOC 2 or an enterprise customer? An independent penetration test by a security engineer: https://auditai.sh/enterprise";
+
+export function enterpriseLine(findings: readonly Finding[]): string | null {
+  return findings.some((f) => f.status !== "suppressed") ? ENTERPRISE_LINE : null;
+}
+
 /** Headline findings as they are; the leads after them, under a heading that says what they are. */
 function pushTiered(out: string[], findings: readonly Finding[], note = LEADS_NOTE): void {
   const leads = findings.filter(isLead);
@@ -146,6 +157,8 @@ export function formatSnapshotText(r: SnapshotScanResult): string {
   out.push(r.coverageStatement, "");
   for (const l of r.limits) out.push(`Note: ${l}`);
   for (const w of s.warnings) out.push(`warning: ${w}`);
+  const pentest = enterpriseLine(r.findings);
+  if (pentest) out.push("", pentest);
   return `${out.join("\n")}\n`;
 }
 
@@ -184,5 +197,7 @@ export function formatScanText(r: ScanResult): string {
   }
   out.push(r.blocking ? "Blocking findings present." : "No blocking findings.");
   for (const w of s.warnings) out.push(`warning: ${w}`);
+  const pentest = enterpriseLine(r.findings);
+  if (pentest) out.push("", pentest);
   return `${out.join("\n")}\n`;
 }

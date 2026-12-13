@@ -14,8 +14,11 @@ import { groupEnd, isPunct, isWord, splitSqlStatements, type Token } from "./sql
  * Whether the user can rewrite that column is the rules' question. Table keys are spelled like
  * `RlsTable.table`; column names lowercase. Text matching over the lexer's tokens; never throws.
  */
-export function roleColumnsIn(text: string): Array<{ table: string; column: string }> {
-  if (!IDENTITY_TEXT.test(text)) return [];
+export function roleColumnsIn(
+  text: string,
+  callerParams: readonly string[] = [],
+): Array<{ table: string; column: string }> {
+  if (!mentionsCaller(text, callerParams)) return [];
   const out: Array<{ table: string; column: string }> = [];
   const add = (table: string, column: string): void => {
     if (!out.some((x) => x.table === table && x.column === column)) out.push({ table, column });
@@ -27,11 +30,11 @@ export function roleColumnsIn(text: string): Array<{ table: string; column: stri
       const [start, end] = enclosing(tk, i);
       const from = findWord(tk, i, end, "from");
       if (from < 0) continue;
-      const rel = readQualifiedName(tk, from + 1);
+      const rel = relationAfterFrom(tk, from);
       if (rel === null) continue;
       const table = qualifiedKey(rel);
       const alias = aliasAfter(tk, rel.next);
-      if (!readsIdentity(tk, from, end) && !identityBefore(tk, start)) continue;
+      if (!readsIdentity(tk, from, end, callerParams) && !identityBefore(tk, start)) continue;
       // Form A: the comparison sits inside the query.
       for (let k = i + 1; k < end; k += 1) {
         // A nested query is judged on its own: its literals say nothing about this table's columns.
@@ -68,8 +71,11 @@ export function roleColumnsIn(text: string): Array<{ table: string; column: stri
  * Whoever can write that column joins the tenant; whether a user can is the rules' question. Same
  * spelling as `roleColumnsIn`; never throws.
  */
-export function scopeColumnsIn(text: string): Array<{ table: string; column: string }> {
-  if (!IDENTITY_TEXT.test(text) || !TENANT_TEXT.test(text)) return [];
+export function scopeColumnsIn(
+  text: string,
+  callerParams: readonly string[] = [],
+): Array<{ table: string; column: string }> {
+  if (!mentionsCaller(text, callerParams) || !TENANT_TEXT.test(text)) return [];
   const out: Array<{ table: string; column: string }> = [];
   const add = (table: string, column: string): void => {
     if (!out.some((x) => x.table === table && x.column === column)) out.push({ table, column });
@@ -81,11 +87,11 @@ export function scopeColumnsIn(text: string): Array<{ table: string; column: str
       const [start, end] = enclosing(tk, i);
       const from = findWord(tk, i, end, "from");
       if (from < 0) continue;
-      const rel = readQualifiedName(tk, from + 1);
+      const rel = relationAfterFrom(tk, from);
       if (rel === null) continue;
       const table = qualifiedKey(rel);
       const alias = aliasAfter(tk, rel.next);
-      if (!readsIdentity(tk, from, end) && !identityBefore(tk, start)) continue;
+      if (!readsIdentity(tk, from, end, callerParams) && !identityBefore(tk, start)) continue;
       // The query selects the tenant column of the caller's row.
       const selected = columnAt(tk, i + 1, alias, table);
       if (
@@ -147,7 +153,7 @@ export function entitlementColumnsIn(text: string): Array<{ table: string; colum
       const [start, end] = enclosing(tk, i);
       const from = findWord(tk, i, end, "from");
       if (from < 0) continue;
-      const rel = readQualifiedName(tk, from + 1);
+      const rel = relationAfterFrom(tk, from);
       if (rel === null) continue;
       const table = qualifiedKey(rel);
       const alias = aliasAfter(tk, rel.next);
@@ -347,16 +353,56 @@ function aliasAfter(tk: readonly Token[], at: number): string | null {
 }
 
 /** The query's WHERE (at its own depth or deeper) reads the caller's identity. */
-function readsIdentity(tk: readonly Token[], from: number, end: number): boolean {
-  for (let j = from; j < end - 2; j += 1) {
+function readsIdentity(
+  tk: readonly Token[],
+  from: number,
+  end: number,
+  callerParams: readonly string[] = [],
+): boolean {
+  for (let j = from; j < end; j += 1) {
     if (
       isWord(tk[j], "auth") &&
       isPunct(tk[j + 1], ".") &&
       (isWord(tk[j + 2], "uid") || isWord(tk[j + 2], "jwt") || isWord(tk[j + 2], "email"))
     )
       return true;
+    // A parameter whose default is the caller (`p_user uuid default auth.uid()`), used bare.
+    const t = tk[j];
+    if (
+      t?.kind === "word" &&
+      callerParams.includes(t.value.toLowerCase()) &&
+      !isPunct(tk[j - 1], ".") &&
+      !isPunct(tk[j + 1], ".")
+    )
+      return true;
   }
   return false;
+}
+
+/**
+ * The text names the caller: `auth.uid()` and the like, or a parameter whose default is the caller.
+ * Such a parameter may be passed explicitly, but a policy or a client that relies on the default
+ * (`is_admin()`) gets the caller, which is what makes the row the caller's own. In a SQL-language
+ * function a column of the same name wins over the parameter; that rare shadowing is not modelled.
+ */
+function mentionsCaller(text: string, callerParams: readonly string[]): boolean {
+  if (IDENTITY_TEXT.test(text)) return true;
+  return callerParams.some((p) =>
+    new RegExp(`(?<![A-Za-z0-9_$."])${p.replace(/\$/g, "\\$")}(?![A-Za-z0-9_$"])`, "i").test(text),
+  );
+}
+
+/**
+ * The relation a FROM reads: the next name, or the first name inside the parentheses Postgres prints
+ * around a join in a stored policy (`FROM (profiles p JOIN x ON ...)`). A subquery is not a relation.
+ */
+function relationAfterFrom(
+  tk: readonly Token[],
+  from: number,
+): ReturnType<typeof readQualifiedName> {
+  if (isPunct(tk[from + 1], "(") && !isWord(tk[from + 2], "select"))
+    return readQualifiedName(tk, from + 2);
+  return readQualifiedName(tk, from + 1);
 }
 
 /** `auth.uid() in (select id from ... where role = 'admin')`: the caller's id is tested against the query's rows. */
